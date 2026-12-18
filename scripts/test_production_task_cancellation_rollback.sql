@@ -1,11 +1,12 @@
 -- =============================================================================
 -- test_production_task_cancellation_rollback.sql
 --
--- 用途: production_tasks 個別取消機能の機能テスト（BEGIN 〜 ROLLBACK のみ）。
+-- 用途: production_tasks 個別取消・一括取消の機能テスト（BEGIN 〜 ROLLBACK のみ）。
 --       以下 2 本の migration 適用後に実行する。
 --         ・20261026000001_production_task_cancellation.sql
 --         ・20261118000001_production_task_cancellation_all_statuses.sql
---       （全status・recurring/spot 両方を取消可能にした仕様が対象）
+--         ・20261217000001_production_tasks_bulk_cancellation.sql
+--       （全status・recurring/spot 両方と、一括取消RPCが対象）
 --
 -- 安全性:
 --   ・全処理を 1 トランザクション内で行い、最後に必ず ROLLBACK する（COMMIT は書かない）。
@@ -103,6 +104,25 @@ begin
 end;
 $$;
 
+create function pg_temp.t_try_cancel_bulk(p_role text, p_auth_uid uuid, p_tasks uuid[], p_reason text) returns text
+language plpgsql as $$
+declare
+  v_count integer;
+begin
+  begin
+    perform pg_temp.t_login(p_role, p_auth_uid);
+    v_count := public.cancel_production_tasks_bulk(p_tasks, p_reason);
+    perform set_config('role', 'none', true);
+    perform set_config('request.jwt.claim.sub', '', true);
+    perform set_config('request.jwt.claim.role', '', true);
+    perform set_config('request.jwt.claims', '', true);
+    return 'OK:' || v_count::text;
+  exception when others then
+    return sqlstate || ': ' || sqlerrm;
+  end;
+end;
+$$;
+
 -- 任意SQL(DML)を指定ロールで実行する。成功時 'OK (rows=n)'、失敗時 'SQLSTATE: message'
 create function pg_temp.t_try_sql(p_role text, p_auth_uid uuid, p_sql text) returns text
 language plpgsql as $$
@@ -152,6 +172,9 @@ do $$
 begin
   if to_regprocedure('public.cancel_production_task(uuid, text)') is null then
     raise exception '前提エラー: cancel_production_task がありません（migration 未適用）';
+  end if;
+  if to_regprocedure('public.cancel_production_tasks_bulk(uuid[], text)') is null then
+    raise exception '前提エラー: cancel_production_tasks_bulk がありません（20261217000001 migration 未適用）';
   end if;
   if not exists (
     select 1 from information_schema.columns
@@ -292,6 +315,54 @@ begin
   values (pg_temp.t_id('t_done_normal'), v_client, 'reel', v_staff_active, 'ZZTEST-PTC-POST t_done_normal')
   returning id into v_id;
   insert into _t_ctx (k, id) values ('h_post_done_normal', v_id);
+end;
+$$;
+
+-- bulk RPC 専用 fixture。1件、混在10件、拒否/ロールバック、上限超過(201件)を用意する。
+do $$
+declare
+  v_client uuid := pg_temp.t_id('client');
+  v_rule uuid := pg_temp.t_id('rule');
+  v_staff uuid := pg_temp.t_id('staff_active');
+  v_task uuid;
+  r record;
+begin
+  for r in
+    select 'b_single'::text as k, 'recurring'::text as task_kind, 'posting_waiting'::text as status, 500 as day_offset
+    union all
+    select 'b_rollback', 'recurring', 'material_waiting', 501
+    union all
+    select 'b_already', 'spot', 'in_production', 502
+    union all
+    select 'b_part', 'spot', 'wcheck_waiting', 503
+    union all
+    select 'b_' || n::text, case when n % 2 = 1 then 'recurring' else 'spot' end,
+      (select status from _t_statuses where ord = ((n - 1) % 7) + 1), 600 + n
+    from generate_series(1, 10) as n
+    union all
+    select 'b_max_' || n::text, 'recurring', 'production_waiting', 1000 + n
+    from generate_series(1, 201) as n
+  loop
+    insert into public.production_tasks (
+      client_id, schedule_rule_id, post_type, task_kind, source_month,
+      scheduled_post_date, original_scheduled_post_date, status,
+      assignee_staff_id, title, notes
+    ) values (
+      v_client,
+      case when r.task_kind = 'recurring' then v_rule else null end,
+      'reel', r.task_kind, date '2099-01-01',
+      date '2099-01-01' + r.day_offset, date '2099-01-01' + r.day_offset, r.status,
+      v_staff, 'ZZTEST-PTC-BULK ' || r.k, 'ZZTEST-PTC-BULK-NOTES ' || r.k
+    ) returning id into v_task;
+    insert into _t_ctx (k, id) values (r.k, v_task);
+  end loop;
+
+  insert into public.w_checks (production_task_id, requested_by_staff_id, asset_type, asset_url, status)
+  values (pg_temp.t_id('b_1'), v_staff, 'canva', 'https://example.invalid/zztest-bulk-wcheck', 'waiting');
+  insert into public.client_confirmations (production_task_id, requested_by_staff_id, status)
+  values (pg_temp.t_id('b_1'), v_staff, 'waiting');
+  insert into public.post_records (production_task_id, client_id, post_type, posted_by_staff_id, title)
+  values (pg_temp.t_id('b_1'), v_client, 'reel', v_staff, 'ZZTEST-PTC-BULK-POST');
 end;
 $$;
 
@@ -491,13 +562,13 @@ begin
   perform pg_temp.t_record('H', '取消済み完了タスク(spot)の post_record は残り、有効(cancelled_at NULL)のまま', 'exists / NULL',
     coalesce((select 'exists / ' || coalesce(cancelled_at::text, 'NULL') from public.post_records where id = pg_temp.t_id('h_post_s_completed')), 'MISSING'),
     exists (select 1 from public.post_records where id = pg_temp.t_id('h_post_s_completed') and cancelled_at is null));
-  perform pg_temp.t_record('H', 'fixture の関連履歴件数（w_checks 2 / client_confirmations 2 / post_records 3）', '2 / 2 / 3',
+  perform pg_temp.t_record('H', 'fixture の関連履歴件数（w_checks 3 / client_confirmations 3 / post_records 4）', '3 / 3 / 4',
     (select count(*)::text from public.w_checks w join _t_ctx c on c.id = w.production_task_id)
       || ' / ' || (select count(*)::text from public.client_confirmations cc join _t_ctx c on c.id = cc.production_task_id)
       || ' / ' || (select count(*)::text from public.post_records p join _t_ctx c on c.id = p.production_task_id),
-    (select count(*) from public.w_checks w join _t_ctx c on c.id = w.production_task_id) = 2
-      and (select count(*) from public.client_confirmations cc join _t_ctx c on c.id = cc.production_task_id) = 2
-      and (select count(*) from public.post_records p join _t_ctx c on c.id = p.production_task_id) = 3);
+    (select count(*) from public.w_checks w join _t_ctx c on c.id = w.production_task_id) = 3
+      and (select count(*) from public.client_confirmations cc join _t_ctx c on c.id = cc.production_task_id) = 3
+      and (select count(*) from public.post_records p join _t_ctx c on c.id = p.production_task_id) = 4);
 end;
 $$;
 
@@ -697,8 +768,194 @@ end;
 $$;
 
 -- =============================================================================
+-- J 一括取消RPC（1件/10件、atomicity、権限、監査・履歴保持）
+-- =============================================================================
+
+create function pg_temp.t_fail_bulk_update() returns trigger
+language plpgsql as $$
+begin
+  if new.title = 'ZZTEST-PTC-BULK b_max_1' then
+    raise exception 'bulk rollback test injected failure';
+  end if;
+  return new;
+end;
+$$;
+
+create trigger zztest_production_tasks_bulk_failure
+before update on public.production_tasks
+for each row execute function pg_temp.t_fail_bulk_update();
+
+do $$
+declare
+  v_auth uuid := pg_temp.t_id('auth_active');
+  v_res text;
+  v_ids uuid[];
+  v_max_ids uuid[];
+  v_task record;
+  v_expected_status text;
+begin
+  -- 1件も専用bulk RPCを1回呼び出す。
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth, array[pg_temp.t_id('b_single')], '  bulk single  ');
+  perform pg_temp.t_record('J', '1件一括取消が成功', 'OK:1', v_res, v_res = 'OK:1');
+  select * into v_task from public.production_tasks where id = pg_temp.t_id('b_single');
+  perform pg_temp.t_record('J', '1件:取消情報設定・status維持・reason trim', 'posting_waiting / bulk single / active staff',
+    v_task.status || ' / ' || coalesce(v_task.cancel_reason, 'NULL') || ' / ' || coalesce(v_task.cancelled_by_staff_id::text, 'NULL'),
+    v_task.cancelled_at is not null and v_task.status = 'posting_waiting'
+      and v_task.cancel_reason = 'bulk single' and v_task.cancelled_by_staff_id = pg_temp.t_id('staff_active'));
+
+  -- recurring/spot混在、全statusを含む10件を1回で取消する。
+  select array_agg(id order by id) into v_ids from _t_ctx where k ~ '^b_[0-9]+$';
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth, v_ids, '共通bulk理由');
+  perform pg_temp.t_record('J', '10件一括取消が成功', 'OK:10', v_res, v_res = 'OK:10');
+  perform pg_temp.t_record('J', '10件にrecurring/spot両方を含む', 'recurring 5 / spot 5',
+    (select count(*) filter (where task_kind = 'recurring')::text || ' / ' || count(*) filter (where task_kind = 'spot')::text
+      from public.production_tasks where id = any(v_ids)),
+    (select count(*) filter (where task_kind = 'recurring') = 5 and count(*) filter (where task_kind = 'spot') = 5
+      from public.production_tasks where id = any(v_ids)));
+  perform pg_temp.t_record('J', '10件すべて取消され、共通actor/reasonを保持', '10 / active staff / 共通bulk理由',
+    (select count(*) filter (where cancelled_at is not null and cancelled_by_staff_id = pg_temp.t_id('staff_active')
+      and cancel_reason = '共通bulk理由')::text || ' / ' || pg_temp.t_id('staff_active')::text || ' / 共通bulk理由'
+      from public.production_tasks where id = any(v_ids)),
+    (select count(*) = 10 and bool_and(cancelled_at is not null)
+      and bool_and(cancelled_by_staff_id = pg_temp.t_id('staff_active'))
+      and bool_and(cancel_reason = '共通bulk理由')
+      from public.production_tasks where id = any(v_ids)));
+  perform pg_temp.t_record('J', '10件batchに7種類すべてのstatusを含む', '7',
+    (select count(distinct status)::text from public.production_tasks where id = any(v_ids)),
+    (select count(distinct status) = 7 from public.production_tasks where id = any(v_ids)));
+
+  for v_task in select * from public.production_tasks where id = any(v_ids) loop
+    select status into v_expected_status
+    from _t_statuses
+    where ord = ((substring(v_task.title from 'b_([0-9]+)$')::integer - 1) % 7) + 1;
+    -- fixture status/task_kindの期待値と照合する（RPCはstatus/kindを変更しない）。
+    perform pg_temp.t_record('J', 'bulk task ' || v_task.id::text || ': status/task_kindは保持', 'status/kind unchanged',
+      v_task.status || ' / ' || v_task.task_kind,
+      v_task.cancelled_at is not null and v_task.status = v_expected_status);
+  end loop;
+
+  perform pg_temp.t_record('J', '各taskにproduction_task_cancelledログがちょうど1件', '0件の不一致',
+    (select count(*)::text from unnest(v_ids) as x(id)
+      where (select count(*) from public.activity_logs a where a.entity_id = x.id and a.action = 'production_task_cancelled') <> 1),
+    (select count(*) from unnest(v_ids) as x(id)
+      where (select count(*) from public.activity_logs a where a.entity_id = x.id and a.action = 'production_task_cancelled') <> 1) = 0);
+
+  -- UPDATE処理中の遅延例外でも、一部だけ取消・監査ログ記録にならない。
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth,
+    array[pg_temp.t_id('b_rollback'), pg_temp.t_id('b_max_1')], '途中失敗テスト');
+  perform pg_temp.t_record('J', 'UPDATE中の途中失敗をRPC全体で拒否', 'error: injected failure', v_res,
+    v_res like '%bulk rollback test injected failure%');
+  perform pg_temp.t_record('J', '途中失敗時に2件とも未取消（全ROLLBACK）', '0 / 0',
+    (select count(*)::text from public.production_tasks where id in (pg_temp.t_id('b_rollback'), pg_temp.t_id('b_max_1')) and cancelled_at is not null)
+      || ' / ' || (select count(*)::text from public.activity_logs where entity_id in (
+        pg_temp.t_id('b_rollback'), pg_temp.t_id('b_max_1')) and action = 'production_task_cancelled'),
+    (select count(*) = 0 from public.production_tasks where id in (pg_temp.t_id('b_rollback'), pg_temp.t_id('b_max_1')) and cancelled_at is not null)
+      and (select count(*) = 0 from public.activity_logs where entity_id in (
+        pg_temp.t_id('b_rollback'), pg_temp.t_id('b_max_1')) and action = 'production_task_cancelled'));
+
+  -- 取消済み recurring も既存行として存在し、同じrule/date/post_typeが再挿入されない。
+  select * into v_task from public.production_tasks where id = pg_temp.t_id('b_1');
+  perform pg_temp.t_record('J', '取消済みrecurringが再生成用の既存行として残る', '1 / unique index excludes no cancelled rows',
+    (select count(*)::text from public.production_tasks where client_id = v_task.client_id
+      and schedule_rule_id = v_task.schedule_rule_id and scheduled_post_date = v_task.scheduled_post_date
+      and post_type = v_task.post_type) || ' / ' || pg_get_indexdef('public.production_tasks_unique_recurring'::regclass),
+    (select count(*) = 1 from public.production_tasks where client_id = v_task.client_id
+      and schedule_rule_id = v_task.schedule_rule_id and scheduled_post_date = v_task.scheduled_post_date
+      and post_type = v_task.post_type)
+      and pg_get_indexdef('public.production_tasks_unique_recurring'::regclass) not ilike '%cancelled_at%');
+  v_res := pg_temp.t_try_sql('authenticated', v_auth, format(
+    'insert into public.production_tasks (client_id, schedule_rule_id, post_type, task_kind, source_month, scheduled_post_date, status, title) '
+    || 'values (%L, %L, %L, ''recurring'', %L, %L, ''production_waiting'', ''ZZTEST-PTC-BULK regenerate'')',
+    v_task.client_id, v_task.schedule_rule_id, v_task.post_type, v_task.source_month, v_task.scheduled_post_date));
+  perform pg_temp.t_record('J', '一括取消済みrecurringと同一rule/date/post_typeの再生成を拒否', 'error 23505',
+    v_res, v_res like '23505:%');
+
+  -- Wチェック、顧客確認、投稿実績を削除/取消しない。
+  perform pg_temp.t_record('J', '一括取消後もWチェック・顧客確認・投稿実績を保持', '1 / 1 / 1',
+    (select count(*)::text from public.w_checks where production_task_id = pg_temp.t_id('b_1')) || ' / '
+      || (select count(*)::text from public.client_confirmations where production_task_id = pg_temp.t_id('b_1')) || ' / '
+      || (select count(*)::text from public.post_records where production_task_id = pg_temp.t_id('b_1')),
+    (select count(*) = 1 from public.w_checks where production_task_id = pg_temp.t_id('b_1'))
+      and (select count(*) = 1 from public.client_confirmations where production_task_id = pg_temp.t_id('b_1'))
+      and (select count(*) = 1 and bool_and(cancelled_at is null) from public.post_records where production_task_id = pg_temp.t_id('b_1')));
+
+  -- 既取消タスクが混じれば、同時に渡した未取消タスクも1件も更新されない。
+  perform pg_temp.t_try_cancel('authenticated', v_auth, pg_temp.t_id('b_already'), '先行個別取消');
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth,
+    array[pg_temp.t_id('b_rollback'), pg_temp.t_id('b_already')], '混在失敗');
+  perform pg_temp.t_record('J', '既取消task混入を拒否', 'error: 既に取消済み', v_res, v_res like '%既に取消済み%');
+  perform pg_temp.t_record('J', '既取消混入時に他の未取消taskを変更しない', 'NULL',
+    coalesce((select cancelled_at::text from public.production_tasks where id = pg_temp.t_id('b_rollback')), 'NULL'),
+    (select cancelled_at is null from public.production_tasks where id = pg_temp.t_id('b_rollback')));
+
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth,
+    array[pg_temp.t_id('b_rollback'), gen_random_uuid()], '存在しないID混入');
+  perform pg_temp.t_record('J', '存在しないID混入を拒否', 'error: 存在しない/操作できない', v_res,
+    v_res like '%存在しない、または操作できない%');
+  perform pg_temp.t_record('J', '存在しないID混入時にrollback対象は未取消', 'NULL',
+    coalesce((select cancelled_at::text from public.production_tasks where id = pg_temp.t_id('b_rollback')), 'NULL'),
+    (select cancelled_at is null from public.production_tasks where id = pg_temp.t_id('b_rollback')));
+
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth, array[]::uuid[], '理由');
+  perform pg_temp.t_record('J', '空配列を拒否', 'error: 選択してください', v_res, v_res like '%タスクを選択%');
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth, null, '理由');
+  perform pg_temp.t_record('J', 'NULL配列を拒否', 'error: 選択してください', v_res, v_res like '%タスクを選択%');
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth, array[pg_temp.t_id('b_rollback')], '   ');
+  perform pg_temp.t_record('J', '空白理由を拒否', 'error: 取消理由を入力', v_res, v_res like '%取消理由を入力%');
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth, array[pg_temp.t_id('b_rollback')], null);
+  perform pg_temp.t_record('J', 'NULL理由を拒否', 'error: 取消理由を入力', v_res, v_res like '%取消理由を入力%');
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth,
+    array[pg_temp.t_id('b_rollback'), pg_temp.t_id('b_rollback')], '重複');
+  perform pg_temp.t_record('J', '重複IDを拒否', 'error: ID重複', v_res, v_res like '%IDが重複%');
+
+  select array_agg(id order by id) into v_max_ids from _t_ctx where k like 'b_max_%';
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', v_auth, v_max_ids, '上限超過');
+  perform pg_temp.t_record('J', '最大200件を超える201件を拒否', 'error: 200件まで', v_res, v_res like '%200件まで%');
+  perform pg_temp.t_record('J', '上限超過で全task未取消', '0',
+    (select count(*)::text from public.production_tasks where id = any(v_max_ids) and cancelled_at is not null),
+    (select count(*) = 0 from public.production_tasks where id = any(v_max_ids) and cancelled_at is not null));
+
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', pg_temp.t_id('auth_part'),
+    array[pg_temp.t_id('b_part')], 'part_time bulk');
+  perform pg_temp.t_record('J', 'part_time等の有効スタッフは既存個別取消と同じく実行可能', 'OK:1', v_res, v_res = 'OK:1');
+  perform pg_temp.t_record('J', 'part_time bulkのactorを保存', pg_temp.t_id('staff_part')::text,
+    (select cancelled_by_staff_id::text from public.production_tasks where id = pg_temp.t_id('b_part')),
+    (select cancelled_at is not null and cancelled_by_staff_id = pg_temp.t_id('staff_part')
+      from public.production_tasks where id = pg_temp.t_id('b_part')));
+
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', pg_temp.t_id('auth_inactive'),
+    array[pg_temp.t_id('b_rollback')], 'inactive');
+  perform pg_temp.t_record('J', 'inactive staffを拒否', 'error: ログインが必要', v_res,
+    v_res like '%ログインが必要です%');
+  v_res := pg_temp.t_try_cancel_bulk('authenticated', pg_temp.t_id('auth_nostaff'),
+    array[pg_temp.t_id('b_rollback')], 'no staff');
+  perform pg_temp.t_record('J', 'staff未登録のauthenticatedを拒否', 'error: ログインが必要', v_res,
+    v_res like '%ログインが必要です%');
+  v_res := pg_temp.t_try_cancel_bulk('anon', null, array[pg_temp.t_id('b_rollback')], 'anon');
+  perform pg_temp.t_record('J', 'anonはbulk RPCを実行不可', 'error 42501', v_res, v_res like '42501:%');
+  perform pg_temp.t_record('J', 'anon EXECUTE権限なし / authenticated EXECUTE権限あり', 'false / true',
+    has_function_privilege('anon', 'public.cancel_production_tasks_bulk(uuid[], text)', 'EXECUTE')::text || ' / '
+      || has_function_privilege('authenticated', 'public.cancel_production_tasks_bulk(uuid[], text)', 'EXECUTE')::text,
+    not has_function_privilege('anon', 'public.cancel_production_tasks_bulk(uuid[], text)', 'EXECUTE')
+      and has_function_privilege('authenticated', 'public.cancel_production_tasks_bulk(uuid[], text)', 'EXECUTE'));
+
+  perform pg_temp.t_record('J', '既取消混入でrollbackした未取消taskに取消ログなし', '0',
+    (select count(*)::text from public.activity_logs where entity_id = pg_temp.t_id('b_rollback') and action = 'production_task_cancelled'),
+    (select count(*) = 0 from public.activity_logs where entity_id = pg_temp.t_id('b_rollback')
+      and action = 'production_task_cancelled'));
+  perform pg_temp.t_record('J', '先行した個別取消は1ログのみ（一括拒否による二重ログなし）', '1',
+    (select count(*)::text from public.activity_logs where entity_id = pg_temp.t_id('b_already') and action = 'production_task_cancelled'),
+    (select count(*) = 1 from public.activity_logs where entity_id = pg_temp.t_id('b_already')
+      and action = 'production_task_cancelled'));
+end;
+$$;
+
+drop trigger zztest_production_tasks_bulk_failure on public.production_tasks;
+drop function pg_temp.t_fail_bulk_update();
+
+-- =============================================================================
 -- D activity_logs（全処理後にまとめて検証）
---   取消成功: t_ok_active(1) + 全status × recurring/spot(14) + t_ok_part(1) = 16 件
+--   取消成功: 既存個別取消16件 + bulk成功(1 + 10 + part_time 1 + 先行取消1) = 29件
 -- =============================================================================
 
 do $$
@@ -714,15 +971,15 @@ begin
   from public.production_tasks pt
   where pt.id = any (v_task_ids) and pt.cancelled_at is not null;
 
-  perform pg_temp.t_record('D', '取消済みタスク数 = 16', '16',
+  perform pg_temp.t_record('D', '取消済みタスク数 = 29', '29',
     coalesce(array_length(v_cancelled_ids, 1), 0)::text,
-    coalesce(array_length(v_cancelled_ids, 1), 0) = 16);
+    coalesce(array_length(v_cancelled_ids, 1), 0) = 29);
 
-  perform pg_temp.t_record('D', 'fixture 全体の取消ログ = 取消成功数(16)', '16',
+  perform pg_temp.t_record('D', 'fixture 全体の取消ログ = 取消成功数(29)', '29',
     (select count(*)::text from public.activity_logs
       where entity_id = any (v_task_ids) and action = 'production_task_cancelled'),
     (select count(*) from public.activity_logs
-      where entity_id = any (v_task_ids) and action = 'production_task_cancelled') = 16);
+      where entity_id = any (v_task_ids) and action = 'production_task_cancelled') = 29);
 
   perform pg_temp.t_record('D', '取消済みタスク 1 件につきログ 1 件（二重ログなし）', '0 件の不一致',
     (select count(*)::text from unnest(v_cancelled_ids) as x(id)

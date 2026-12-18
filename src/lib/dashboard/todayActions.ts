@@ -5,6 +5,7 @@ import { getClientConfirmationElapsedDays, getClientConfirmationLevel } from "@/
 import { INTERNAL_TASK_PRIORITY_LABELS, INTERNAL_TASK_STATUS_LABELS } from "@/lib/internalTasks/labels";
 import type { PendingWCheckItem } from "@/lib/wchecks/queries";
 import { relevantDueDates, type DashboardData } from "./queries";
+import { isProductionTaskOverdue } from "@/lib/scheduling/taskDeadline";
 
 type ProductionTaskRow = Database["public"]["Tables"]["production_tasks"]["Row"];
 type InternalTaskRow = Database["public"]["Tables"]["internal_tasks"]["Row"];
@@ -135,8 +136,11 @@ export function buildTodayActionItems(params: {
 
   const taskItems: TodayActionItem[] = [...taskById.values()].map((task) => {
     const earliest = earliestDueDate(task);
-    const urgency: UrgencyLevel | null =
-      earliest !== null && earliest < today ? "overdue" : earliest === today ? "due_today" : null;
+    const urgency: UrgencyLevel | null = isProductionTaskOverdue(task, today)
+      ? "overdue"
+      : earliest === today
+        ? "due_today"
+        : null;
     return {
       id: `task-${task.id}`,
       statusValue: task.status,

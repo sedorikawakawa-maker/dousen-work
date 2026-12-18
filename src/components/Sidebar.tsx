@@ -29,6 +29,7 @@ function buildNavGroups(role: StaffRole): NavGroup[] {
         { href: "/notifications", label: "通知" },
         { href: "/wchecks", label: "Wチェック待ち" },
         { href: "/client-confirmations", label: "顧客確認待ち" },
+        { href: "/tasks", label: "制作タスク" },
         { href: "/internal-tasks", label: "社内タスク" },
       ],
     },
@@ -92,6 +93,7 @@ function isActive(pathname: string, href: string): boolean {
   if (href === "/internal-tasks") {
     return pathname.startsWith("/internal-tasks/") && !pathname.startsWith("/internal-tasks/new");
   }
+  if (href === "/tasks") return pathname.startsWith("/tasks/");
   if (href === "/outsourcing") {
     return pathname.startsWith("/outsourcing/") && !pathname.startsWith("/outsourcing/new");
   }

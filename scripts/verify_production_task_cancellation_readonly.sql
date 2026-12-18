@@ -1,10 +1,11 @@
 -- =============================================================================
 -- verify_production_task_cancellation_readonly.sql
 --
--- 用途: 以下 2 本の migration 適用後の read-only 確認。
+-- 用途: 以下 3 本の migration 適用後の read-only 確認。
 --         ・supabase/migrations/20261026000001_production_task_cancellation.sql
 --         ・supabase/migrations/20261118000001_production_task_cancellation_all_statuses.sql
---       （全status・recurring/spot 両方を取消可能にした仕様が対象）
+--         ・supabase/migrations/20261217000001_production_tasks_bulk_cancellation.sql
+--       （全status・recurring/spot両方と、一括取消RPCが対象）
 --
 -- ・SELECT のみ。DDL / DML / 関数呼び出し（cancel_production_task）は一切行わない。
 -- ・1本のSELECTで「check / expected / actual / ok」の一覧を返す。
@@ -21,6 +22,14 @@ fn as (
     and p.proname = 'cancel_production_task'
     and pg_get_function_identity_arguments(p.oid) = 'p_task_id uuid, p_reason text'
 ),
+bulk_fn as (
+       select p.oid, p.prosecdef, p.prosrc, p.proacl, p.proconfig
+       from pg_proc p
+       join pg_namespace n on n.oid = p.pronamespace
+       where n.nspname = 'public'
+              and p.proname = 'cancel_production_tasks_bulk'
+              and pg_get_function_identity_arguments(p.oid) = 'p_task_ids uuid[], p_reason text'
+),
 fn_acl as (
   -- proacl が NULL の場合はデフォルト権限（PUBLIC に EXECUTE）とみなす
   select (a).grantee, (a).privilege_type
@@ -28,6 +37,21 @@ fn_acl as (
     select aclexplode(coalesce(fn.proacl, acldefault('f', (select proowner from pg_proc where oid = fn.oid)))) as a
     from fn
   ) s
+),
+bulk_fn_acl as (
+  -- proacl が NULL の場合はデフォルト権限（PUBLIC に EXECUTE）とみなす
+  select (a).grantee, (a).privilege_type
+  from (
+    select aclexplode(coalesce(bulk_fn.proacl, acldefault('f', (select proowner from pg_proc where oid = bulk_fn.oid)))) as a
+    from bulk_fn
+  ) s
+),
+staff_id_fn as (
+  select p.prosrc
+  from pg_proc p
+  join pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = 'public' and p.proname = 'current_staff_id'
+    and pg_get_function_identity_arguments(p.oid) = ''
 ),
 post_fn as (
   select p.oid, p.prosecdef, p.prosrc
@@ -215,6 +239,118 @@ checks as (
   select 59, 'RPC does not DELETE', 'no DELETE statement',
          coalesce((select case when prosrc ~* '\mdelete\s+from\M' then 'DELETE FOUND' else 'ok' end from fn), 'MISSING'),
          exists (select 1 from fn where prosrc !~* '\mdelete\s+from\M')
+
+  -- ----------------------------------------------------------------- bulk RPC (20261217000001)
+  union all
+  select 100, 'function public.cancel_production_tasks_bulk(uuid[], text)', 'exists',
+         case when exists (select 1 from bulk_fn) then 'exists' else 'MISSING' end,
+         exists (select 1 from bulk_fn)
+  union all
+  select 101, 'bulk RPC is SECURITY INVOKER', 'prosecdef=false',
+         coalesce((select 'prosecdef=' || prosecdef::text from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where not prosecdef)
+  union all
+  select 102, 'bulk RPC search_path=public', 'proconfig contains search_path=public',
+         coalesce((select coalesce(array_to_string(proconfig, ','), '(none)') from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where 'search_path=public' = any (coalesce(proconfig, '{}')))
+  union all
+  select 103, 'bulk RPC authenticated has EXECUTE', 'true',
+         coalesce((select has_function_privilege('authenticated', oid, 'EXECUTE')::text from bulk_fn), 'MISSING'),
+         coalesce((select has_function_privilege('authenticated', oid, 'EXECUTE') from bulk_fn), false)
+  union all
+  select 104, 'bulk RPC anon has NO EXECUTE (PUBLIC経由も含む)', 'false',
+         coalesce((select has_function_privilege('anon', oid, 'EXECUTE')::text from bulk_fn), 'MISSING'),
+         coalesce((select not has_function_privilege('anon', oid, 'EXECUTE') from bulk_fn), false)
+  union all
+  select 105, 'bulk RPC PUBLIC has NO EXECUTE', 'no ACL entry for grantee=0(PUBLIC)',
+         case when not exists (select 1 from bulk_fn) then 'MISSING'
+              when exists (select 1 from bulk_fn_acl where grantee = 0 and privilege_type = 'EXECUTE') then 'PUBLIC EXECUTE granted'
+              else 'none' end,
+         exists (select 1 from bulk_fn)
+           and not exists (select 1 from bulk_fn_acl where grantee = 0 and privilege_type = 'EXECUTE')
+  union all
+       select 106, 'bulk RPC checks current_staff_id() and active staff', 'current_staff_id + active-only helper + NULL rejection',
+                             coalesce((select case when b.prosrc ilike '%current_staff_id()%'
+                                                                                                                 and b.prosrc ilike '%v_staff_id is null%'
+                                                                                                                 and s.prosrc ilike '%is_active = true%'
+                                                                                                          then 'RPC guard and active-only helper found' else 'missing/mismatch' end
+                                                                from bulk_fn b cross join staff_id_fn s), 'MISSING'),
+                             exists (select 1 from bulk_fn b cross join staff_id_fn s
+                                                         where b.prosrc ilike '%current_staff_id()%'
+                                                                and b.prosrc ilike '%v_staff_id is null%'
+                                                                and s.prosrc ilike '%is_active = true%')
+  union all
+  select 107, 'bulk RPC locks selected rows FOR UPDATE', 'contains FOR UPDATE',
+         coalesce((select case when prosrc ~* 'for\s+update' then 'found' else 'missing' end from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where prosrc ~* 'for\s+update')
+  union all
+  select 108, 'bulk RPC rejects empty/NULL ID array and empty reason', 'guards present',
+         coalesce((select concat_ws(',',
+                    case when prosrc ilike '%p_task_ids is null%' and prosrc ilike '%cardinality(p_task_ids) = 0%' then 'empty_ids' end,
+                    case when prosrc ilike '%p_reason is null%' and prosrc ilike '%btrim(p_reason)%' then 'empty_reason' end) from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where prosrc ilike '%p_task_ids is null%'
+                   and prosrc ilike '%cardinality(p_task_ids) = 0%'
+                   and prosrc ilike '%p_reason is null%'
+                   and prosrc ilike '%btrim(p_reason)%')
+  union all
+  select 109, 'bulk RPC rejects requests above 200 IDs', 'v_requested_count > 200',
+         coalesce((select case when prosrc ilike '%v_requested_count > 200%' then 'guard present' else 'missing' end from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where prosrc ilike '%v_requested_count > 200%')
+  union all
+  select 110, 'bulk RPC rejects duplicate IDs', 'count(distinct task_id) validation',
+         coalesce((select case when prosrc ilike '%count(distinct task_id)%' then 'guard present' else 'missing' end from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where prosrc ilike '%count(distinct task_id)%')
+  union all
+  select 111, 'bulk RPC rejects missing/inaccessible IDs as a whole', 'locked count compared to requested count',
+         coalesce((select case when prosrc ilike '%v_locked_count <> v_requested_count%'
+                               and prosrc ilike '%操作できないタスクが含まれています%'
+                               then 'guard present' else 'missing' end from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where prosrc ilike '%v_locked_count <> v_requested_count%'
+                   and prosrc ilike '%操作できないタスクが含まれています%')
+  union all
+  select 112, 'bulk RPC rejects already-cancelled task mixed into batch', 'cancelled_at IS NOT NULL guard',
+         coalesce((select case when prosrc ilike '%task.cancelled_at is not null%'
+                               and prosrc ilike '%既に取消済みのタスクが含まれています%'
+                               then 'guard present' else 'missing' end from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where prosrc ilike '%task.cancelled_at is not null%'
+                   and prosrc ilike '%既に取消済みのタスクが含まれています%')
+  union all
+  select 113, 'bulk RPC has no recurring/spot restriction', 'no task_kind guard',
+         coalesce((select case when prosrc ilike '%task_kind%' then 'task_kind reference found' else 'no task_kind restriction' end from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where prosrc not ilike '%task_kind%')
+  union all
+  select 114, 'bulk RPC has no status restriction and does not update status', 'no status predicate or assignment',
+         coalesce((select case when prosrc ~* 'where[^;]*\mstatus\s*=' or prosrc ~* 'set[^;]*\mstatus\s*='
+                               then 'status restriction/update found' else 'no status restriction/update' end from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where prosrc !~* 'where[^;]*\mstatus\s*='
+                   and prosrc !~* 'set[^;]*\mstatus\s*=')
+  union all
+  select 115, 'bulk RPC does not DELETE production_tasks', 'no DELETE statement',
+         coalesce((select case when prosrc ~* '\mdelete\s+from\M' then 'DELETE FOUND' else 'ok' end from bulk_fn), 'MISSING'),
+         exists (select 1 from bulk_fn where prosrc !~* '\mdelete\s+from\M')
+  union all
+  select 116, 'bulk RPC updates only cancellation metadata after full validation', 'cancelled_* SET and affected-row count checked',
+                             coalesce((select case when prosrc ~* 'cancelled_at\s*=\s*now\s*\(\s*\)'
+                                                                                                                 and prosrc ~* 'cancelled_by_staff_id\s*=\s*v_staff_id'
+                                                                                                                 and prosrc ~* 'cancel_reason\s*=\s*btrim\s*\(\s*p_reason\s*\)'
+                                                                                                                 and prosrc ~* 'v_cancelled_count\s*<>\s*v_requested_count'
+                               then 'expected update/guard found' else 'body mismatch' end from bulk_fn), 'MISSING'),
+                             exists (select 1 from bulk_fn where prosrc ~* 'cancelled_at\s*=\s*now\s*\(\s*\)'
+                                                                and prosrc ~* 'cancelled_by_staff_id\s*=\s*v_staff_id'
+                                                                and prosrc ~* 'cancel_reason\s*=\s*btrim\s*\(\s*p_reason\s*\)'
+                                                                and prosrc ~* 'v_cancelled_count\s*<>\s*v_requested_count')
+  union all
+  select 117, 'existing production_task cancellation log trigger remains enabled', 'AFTER UPDATE -> log_production_tasks_cancellation',
+         coalesce((select fn_name::text || ' / enabled=' || tgenabled::text from trg
+                   where tgname = 'production_tasks_log_cancellation'), 'MISSING'),
+         exists (select 1 from trg where tgname = 'production_tasks_log_cancellation'
+                   and fn_name = 'log_production_tasks_cancellation' and tgenabled <> 'D' and tgtype = 17)
+  union all
+  select 118, 'bulk migration does not add/replace production_tasks RLS policies', 'existing three policies unchanged',
+         (select count(*)::text || ' policies / DELETE-or-ALL=' || count(*) filter (where cmd in ('DELETE', 'ALL'))::text from pol),
+         (select count(*) = 3 and count(*) filter (where cmd in ('DELETE', 'ALL')) = 0
+            and bool_and(policyname in ('production_tasks_select', 'production_tasks_insert', 'production_tasks_update'))
+          from pol)
 
   -- ----------------------------------------------------------------- RLS / policy
   union all

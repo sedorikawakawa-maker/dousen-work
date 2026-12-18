@@ -1140,6 +1140,13 @@ export interface Database {
         };
         Returns: undefined;
       };
+      cancel_production_tasks_bulk: {
+        Args: {
+          p_task_ids: string[];
+          p_reason: string;
+        };
+        Returns: number;
+      };
       create_outsourcing_delivery: {
         Args: {
           p_outsourcing_request_id: string;

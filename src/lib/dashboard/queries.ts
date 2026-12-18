@@ -8,6 +8,9 @@ import {
   type PendingConfirmationItem,
 } from "@/lib/clientConfirmations/queries";
 import { getClientConfirmationElapsedDays } from "@/lib/reminders/clientConfirmation";
+import { relevantProductionTaskDueDates } from "@/lib/scheduling/taskDeadline";
+
+export { relevantProductionTaskDueDates as relevantDueDates } from "@/lib/scheduling/taskDeadline";
 
 type TypedClient = SupabaseClient<Database>;
 type ProductionTaskRow = Database["public"]["Tables"]["production_tasks"]["Row"];
@@ -121,15 +124,6 @@ export interface DashboardData {
   postingWaitingTasks: ProductionTaskRow[];
 }
 
-export function relevantDueDates(task: ProductionTaskRow): string[] {
-  return [
-    task.production_start_date,
-    task.wcheck_due_date,
-    task.client_confirm_due_date,
-    task.scheduled_post_date,
-  ].filter((d): d is string => d !== null);
-}
-
 export async function getDashboardData(
   supabase: TypedClient,
   staffId: string,
@@ -179,12 +173,12 @@ export async function getDashboardData(
     myIncompleteTasks = data ?? [];
   }
 
-  const dueTodayTasks = myIncompleteTasks.filter((t) => relevantDueDates(t).includes(today));
+  const dueTodayTasks = myIncompleteTasks.filter((t) => relevantProductionTaskDueDates(t).includes(today));
   const postingWaitingTasks = myIncompleteTasks.filter((t) => t.status === "posting_waiting");
 
   const priorityTasks = myIncompleteTasks
     .map((t) => {
-      const dates = relevantDueDates(t);
+      const dates = relevantProductionTaskDueDates(t);
       const earliest = dates.length > 0 ? dates.sort()[0] : null;
       return { task: t, earliest };
     })
