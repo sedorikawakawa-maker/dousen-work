@@ -41,14 +41,16 @@ export function BulkProductionTaskCancellation({
   totalCount,
   page,
   pageCount,
-  filterHref,
+  previousPageHref,
+  nextPageHref,
 }: {
   tasks: ProductionTaskListItem[];
   clientNameById: Record<string, string>;
   totalCount: number;
   page: number;
   pageCount: number;
-  filterHref: (page: number) => string;
+  previousPageHref: string | null;
+  nextPageHref: string | null;
 }) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [state, formAction, pending] = useActionState(cancelProductionTasksBulkAction, INITIAL_ACTION_STATE);
@@ -154,9 +156,9 @@ export function BulkProductionTaskCancellation({
 
       {pageCount > 1 ? (
         <nav aria-label="制作タスク一覧ページ" className="flex items-center justify-center gap-3">
-          {page > 1 ? <Link className="rounded-full border border-neutral-300 px-4 py-2 text-sm" href={filterHref(page - 1)}>前へ</Link> : null}
+          {previousPageHref ? <Link className="rounded-full border border-neutral-300 px-4 py-2 text-sm" href={previousPageHref}>前へ</Link> : null}
           <span className="text-sm text-neutral-600">{page} / {pageCount}ページ</span>
-          {page < pageCount ? <Link className="rounded-full border border-neutral-300 px-4 py-2 text-sm" href={filterHref(page + 1)}>次へ</Link> : null}
+          {nextPageHref ? <Link className="rounded-full border border-neutral-300 px-4 py-2 text-sm" href={nextPageHref}>次へ</Link> : null}
         </nav>
       ) : null}
 

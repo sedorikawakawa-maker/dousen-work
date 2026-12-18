@@ -58,6 +58,9 @@ export default async function ProductionTasksPage({
     return `/tasks?${query.toString()}`;
   }
 
+  const previousPageHref = result.page > 1 ? filterHref(result.page - 1) : null;
+  const nextPageHref = result.page < result.pageCount ? filterHref(result.page + 1) : null;
+
   const componentKey = [
     filters.overdueOnly,
     filters.clientId,
@@ -126,7 +129,8 @@ export default async function ProductionTasksPage({
         totalCount={result.totalCount}
         page={result.page}
         pageCount={result.pageCount}
-        filterHref={filterHref}
+        previousPageHref={previousPageHref}
+        nextPageHref={nextPageHref}
       />
     </PageContainer>
   );
