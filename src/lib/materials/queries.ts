@@ -81,18 +81,28 @@ export async function listMaterialOptionsForClient(
   return options;
 }
 
-/** 主担当・副担当へ新着素材の通知を作成する（顧客向けフォーム・スタッフ登録の両方から呼び出す）。 */
+/** 新着素材をactive staffへ通知する（パートは当該顧客の主担当・副担当のみ）。 */
 export async function notifyAssignedStaffOfNewMaterialSubmission(
   supabase: TypedClient,
   params: { clientId: string; clientName: string; submissionId: string; submissionTitle: string },
 ): Promise<void> {
-  const { data: assignments } = await supabase
-    .from("client_assignments")
-    .select("staff_id")
-    .eq("client_id", params.clientId)
-    .is("active_to", null);
+  const [{ data: assignments }, { data: activeStaff }] = await Promise.all([
+    supabase
+      .from("client_assignments")
+      .select("staff_id")
+      .eq("client_id", params.clientId)
+      .is("active_to", null),
+    supabase.from("staff").select("id, role").eq("is_active", true),
+  ]);
 
-  const recipientIds = [...new Set((assignments ?? []).map((a) => a.staff_id))];
+  const assignedStaffIds = new Set((assignments ?? []).map((assignment) => assignment.staff_id));
+  const recipientIds = [
+    ...new Set(
+      (activeStaff ?? [])
+        .filter((staff) => staff.role !== "part_time" || assignedStaffIds.has(staff.id))
+        .map((staff) => staff.id),
+    ),
+  ];
   if (recipientIds.length === 0) return;
 
   await supabase.from("notifications").insert(
