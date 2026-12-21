@@ -144,11 +144,17 @@ export function resolveNotificationHref(
   // 過去通知用: entity_type='material'（旧仕様）は必ず維持する。
   if (notification.entity_type === "material" && notification.entity_id) {
     const clientId = materialClientIdById.get(notification.entity_id);
-    if (clientId) return `/clients/${clientId}?tab=materials`;
+    if (clientId) {
+      const tab = notification.notification_type === "new_material" ? "communication" : "materials";
+      return `/clients/${clientId}?tab=${tab}`;
+    }
   }
   if (notification.entity_type === "material_submission" && notification.entity_id) {
     const clientId = materialSubmissionClientIdById.get(notification.entity_id);
-    if (clientId) return `/clients/${clientId}?tab=materials`;
+    if (clientId) {
+      const tab = notification.notification_type === "new_material" ? "communication" : "materials";
+      return `/clients/${clientId}?tab=${tab}`;
+    }
   }
   if (notification.entity_type === "outsourcing_request" && notification.entity_id) {
     return `/outsourcing/${notification.entity_id}`;

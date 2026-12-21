@@ -140,7 +140,9 @@ export default async function ClientDetailPage({
     keys: group.keys.filter(isTabVisible),
   })).filter((group) => group.keys.length > 0);
 
-  const activeTab: TabKey = visibleTabs.some((t) => t.key === tab) ? (tab as TabKey) : "overview";
+  // 通知リンク用の「やりとり」URLは、既存の素材タブを表示するエイリアス。
+  const requestedTab = tab === "communication" ? "materials" : tab;
+  const activeTab: TabKey = visibleTabs.some((t) => t.key === requestedTab) ? (requestedTab as TabKey) : "overview";
   const activeGroup = visibleGroups.find((group) => group.keys.includes(activeTab)) ?? visibleGroups[0];
 
   const [detail, staffOptions] = await Promise.all([
